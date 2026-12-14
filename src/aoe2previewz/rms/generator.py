@@ -291,6 +291,16 @@ def _generate_lands(
     return terrain, player_starts
 
 
+def _safe_int(val: str | None, default: int = 0) -> int:
+    if val is None:
+        return default
+    cleaned = val.strip().lstrip("(").rstrip(")")
+    try:
+        return int(float(cleaned))
+    except ValueError:
+        return default
+
+
 def _generate_elevation(
     script: RMSScript,
     terrain: np.ndarray,
@@ -315,7 +325,7 @@ def _generate_elevation(
             max_h = 4
         base_t_str = block.get_str("base_terrain")
         base_t = resolve_terrain(base_t_str, script.consts) if base_t_str else None
-        num_clumps = max(1, block.get_int("number_of_clumps", 8))
+        num_clumps = max(1, min(28, block.get_int("number_of_clumps", 8)))
         num_tiles = max(80, block.get_int("number_of_tiles", int(size * size * 0.08)))
         clump_r = max(5.0, min(size * 0.22, math.sqrt((num_tiles / num_clumps) / math.pi) * 1.25))
 
@@ -356,10 +366,10 @@ def _generate_cliffs(
     if not script.cliff_attrs:
         return []
     size = terrain.shape[0]
-    min_c = int(script.cliff_attrs.get("min_number_of_cliffs", ["2"])[0])
-    max_c = int(script.cliff_attrs.get("max_number_of_cliffs", [str(max(min_c, 4))])[0])
-    min_len = int(script.cliff_attrs.get("min_length_of_cliff", ["4"])[0])
-    max_len = int(script.cliff_attrs.get("max_length_of_cliff", [str(max(min_len, 7))])[0])
+    min_c = _safe_int((script.cliff_attrs.get("min_number_of_cliffs") or ["2"])[0], 2)
+    max_c = _safe_int((script.cliff_attrs.get("max_number_of_cliffs") or [str(max(min_c, 4))])[0], max(min_c, 4))
+    min_len = _safe_int((script.cliff_attrs.get("min_length_of_cliff") or ["4"])[0], 4)
+    max_len = _safe_int((script.cliff_attrs.get("max_length_of_cliff") or [str(max(min_len, 7))])[0], max(min_len, 7))
 
     count = rng.randint(max(0, min_c), max(min_c, max_c))
     count = min(count, 10)
@@ -429,6 +439,8 @@ def _generate_terrains(
         num_clumps = max(1, block.get_int("number_of_clumps", 12))
         if block.has_flag("set_scale_by_groups"):
             num_clumps = max(num_clumps, int(num_clumps * (size / 144.0)))
+        # Official DE RMS scripts often use 999/9999 clumps to scatter terrain widely; cap for fast previewing
+        num_clumps = min(num_clumps, 55)
 
         eligible = np.ones((size, size), dtype=bool)
         if base_t is not None:

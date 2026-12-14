@@ -51,7 +51,9 @@ def detect(
     """Auto-detect local Age of Empires II: Definitive Edition Steam installations."""
     installs = find_aoe2de_installs(steam_dir)
     maps = discover_maps(steam_dir=steam_dir, include_samples=True)
-    official_count = sum(1 for m in maps if m.category in ("official", "real_world"))
+    official_count = sum(
+        1 for m in maps if m.category in ("official", "real_world", "special", "battle_royale")
+    )
     sample_count = sum(1 for m in maps if m.category == "sample")
 
     payload = {

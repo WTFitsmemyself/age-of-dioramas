@@ -25,6 +25,7 @@ _REAL_WORLD_KEYWORDS = {
     "amazon",
     "madagascar",
     "west_africa",
+    "westafrica",
     "horn_of_africa",
     "india",
     "indochina",
@@ -33,12 +34,23 @@ _REAL_WORLD_KEYWORDS = {
     "philippines",
     "antarctica",
     "aral_sea",
+    "aralsea",
     "black_sea",
     "caucasus",
     "siberia",
+    "spain",
 }
 
+# Candidate relative paths inside an AoE2DE install root where official .rms/.rms2 scripts live
+_RMS_SUBDIRS = [
+    Path("AgeOfEmpires2Data/resources/_common/drs/gamedata_x2"),
+    Path("AgeOfEmpires2Data/resources/_common/random-map-scripts"),
+    Path("resources/_common/drs/gamedata_x2"),
+    Path("resources/_common/random-map-scripts"),
+]
+
 _VDF_PATH_RE = re.compile(r'"path"\s+"([^"]+)"', re.IGNORECASE)
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 
 def slugify_map_name(name: str) -> str:
@@ -47,10 +59,26 @@ def slugify_map_name(name: str) -> str:
 
 
 def pretty_map_name(stem: str) -> str:
-    """Convert AoE2:DE RMS filenames (e.g., `rm_gold-rush` or `Black_Forest`) into clean titles."""
-    cleaned = re.sub(r"^(rm_|rw_|ew_|dm_)", "", stem, flags=re.IGNORECASE)
+    """Convert AoE2:DE RMS filenames into clean display titles."""
+    cleaned = re.sub(
+        r"^(real_world_|special_map_|rm_|rw_|ew_|dm_|br_)",
+        "",
+        stem,
+        flags=re.IGNORECASE,
+    )
+    # Split camelCase (e.g. FrigidLake -> Frigid Lake, TeamMoats -> Team Moats)
+    cleaned = _CAMEL_BOUNDARY_RE.sub(" ", cleaned)
     cleaned = cleaned.replace("_", " ").replace("-", " ").strip()
-    return " ".join(w.capitalize() if not w.isupper() else w for w in cleaned.split()) or stem
+    words = cleaned.split()
+    out: list[str] = []
+    for w in words:
+        if w.upper() in {"CTR", "EW", "DM", "BR", "II", "III"}:
+            out.append(w.upper() if w.upper() != "CTR" else "CtR")
+        elif w.isupper() and len(w) <= 3:
+            out.append(w)
+        else:
+            out.append(w.capitalize())
+    return " ".join(out) or stem
 
 
 def sample_maps_dir() -> Path:
@@ -64,11 +92,11 @@ def sample_maps_dir() -> Path:
 
 def _candidate_aoe2de_roots(extra_dir: Path | None = None) -> list[tuple[Path, str]]:
     """Return candidate AoE2DE install root directories on macOS (and env overrides)."""
+    if extra_dir is not None:
+        return [(extra_dir.expanduser(), "custom")]
+
     candidates: list[tuple[Path, str]] = []
     home = Path.home()
-
-    if extra_dir is not None:
-        candidates.append((extra_dir.expanduser(), "custom"))
 
     env_dir = os.environ.get("AOE2DE_DIR")
     if env_dir:
@@ -125,15 +153,23 @@ def _candidate_aoe2de_roots(extra_dir: Path | None = None) -> list[tuple[Path, s
     return unique
 
 
+def _rms_dirs_for_root(root: Path) -> list[Path]:
+    """Find all RMS script directories inside a given AoE2:DE root."""
+    found: list[Path] = []
+    for rel in _RMS_SUBDIRS:
+        cand = root / rel
+        if cand.is_dir():
+            found.append(cand)
+    if not found and (any(root.glob("*.rms")) or any(root.glob("*.rms2"))):
+        found.append(root)
+    return found
+
+
 def find_aoe2de_installs(extra_dir: Path | None = None) -> list[tuple[Path, str]]:
     """Return all existing AoE2:DE installation directories found on disk."""
     found: list[tuple[Path, str]] = []
     for root, label in _candidate_aoe2de_roots(extra_dir):
-        if not root.is_dir():
-            continue
-        # Accept either the AoE2DE root or a directory containing .rms files directly
-        rms_dir = root / "resources" / "_common" / "random-map-scripts"
-        if rms_dir.is_dir() or any(root.glob("*.rms")) or any(root.glob("*.rms2")):
+        if root.is_dir() and _rms_dirs_for_root(root):
             found.append((root, label))
     return found
 
@@ -143,12 +179,14 @@ def get_include_dirs(extra_dir: Path | None = None) -> list[Path]:
     dirs: list[Path] = []
     for root, _ in find_aoe2de_installs(extra_dir):
         for rel in [
-            Path("resources/_common/random-map-scripts"),
+            Path("AgeOfEmpires2Data/resources/_common/drs/gamedata_x2"),
+            Path("AgeOfEmpires2Data/resources/_common/random-map-scripts"),
             Path("resources/_common/drs/gamedata_x2"),
+            Path("resources/_common/random-map-scripts"),
             Path("resources/_common/drs/gamedata_x1"),
         ]:
             cand = root / rel
-            if cand.is_dir():
+            if cand.is_dir() and cand not in dirs:
                 dirs.append(cand)
     return dirs
 
@@ -170,8 +208,8 @@ def discover_maps(
             key=lambda p: p.name.lower(),
         )
         for path in files:
-            # Skip internal helper/include scripts if any
-            if path.stem.lower().endswith("_inc") or path.stem.lower().startswith("include"):
+            low_stem = path.stem.lower()
+            if low_stem.endswith("_inc") or low_stem.startswith("include"):
                 continue
             name = pretty_map_name(path.stem)
             slug = slugify_map_name(name)
@@ -181,9 +219,15 @@ def discover_maps(
 
             category = default_category
             if default_category == "official":
-                norm = path.stem.lower().replace("-", "_")
-                if norm.startswith("rw_") or any(k in norm for k in _REAL_WORLD_KEYWORDS):
+                norm = low_stem.replace("-", "_")
+                if norm.startswith("real_world_") or norm.startswith("rw_") or any(
+                    k in norm for k in _REAL_WORLD_KEYWORDS
+                ):
                     category = "real_world"
+                elif norm.startswith("special_map_") or norm.startswith("ctr "):
+                    category = "special"
+                elif norm.startswith("br_"):
+                    category = "battle_royale"
 
             discovered.append(
                 DiscoveredMap(
@@ -198,16 +242,16 @@ def discover_maps(
 
     # 1. Steam / CrossOver / Whisky / custom AoE2:DE installs (highest priority!)
     for root, label in find_aoe2de_installs(steam_dir):
-        rms_dir = root / "resources" / "_common" / "random-map-scripts"
-        if rms_dir.is_dir():
-            _add_dir(rms_dir, source=label, default_category="official")
-        else:
-            _add_dir(root, source=label, default_category="custom")
+        rms_dirs = _rms_dirs_for_root(root)
+        for rms_dir in rms_dirs:
+            cat = "official" if rms_dir != root else "custom"
+            _add_dir(rms_dir, source=label, default_category=cat)
 
-    # 2. Built-in sample maps (so the utility works out-of-the-box before Steam finishes!)
+    # 2. Built-in sample maps (fallback for maps not already discovered from Steam)
     if include_samples:
         _add_dir(sample_maps_dir(), source="built-in", default_category="sample")
 
+    discovered.sort(key=lambda m: (m.category != "official", m.name.lower()))
     return discovered
 
 
@@ -233,12 +277,10 @@ def resolve_map_query(
     target_slug = slugify_map_name(query)
     q_low = query.lower().strip()
 
-    # Exact id or name match
     for m in maps:
         if m.id == target_slug or m.name.lower() == q_low:
             return m
 
-    # Prefix / substring match
     for m in maps:
         if q_low in m.name.lower() or target_slug in m.id:
             return m

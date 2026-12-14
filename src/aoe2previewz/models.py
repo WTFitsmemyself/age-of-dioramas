@@ -249,6 +249,6 @@ class DiscoveredMap:
     id: str
     name: str
     path: Path
-    category: Literal["official", "real_world", "custom", "sample"]
+    category: Literal["official", "real_world", "special", "battle_royale", "custom", "sample"]
     source: str
     extension: str
