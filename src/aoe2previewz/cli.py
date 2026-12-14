@@ -1,0 +1,271 @@
+"""Fancy Rich + Typer CLI for AoE2Previewz."""
+
+from __future__ import annotations
+
+import json
+import random
+import subprocess
+import time
+from pathlib import Path
+from typing import Optional
+
+import typer
+from rich.console import Console
+from rich.panel import Panel
+from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
+from rich.table import Table
+
+from aoe2previewz import __version__
+from aoe2previewz.models import MapSize, RenderConfig, RenderStyle
+from aoe2previewz.render import render_map
+from aoe2previewz.rms import generate_map_from_rms, parse_rms_file
+from aoe2previewz.steam import (
+    discover_maps,
+    find_aoe2de_installs,
+    get_include_dirs,
+    resolve_map_query,
+)
+
+app = typer.Typer(
+    name="aoe2previewz",
+    help="Whimsical high-resolution diorama & cartographic preview renderer for AoE2:DE maps.",
+    no_args_is_help=True,
+    rich_markup_mode="rich",
+)
+console = Console()
+
+
+@app.command()
+def version() -> None:
+    """Show AoE2Previewz version."""
+    console.print(f"[bold gold1]AoE2Previewz[/bold gold1] v{__version__}")
+
+
+@app.command()
+def detect(
+    steam_dir: Optional[Path] = typer.Option(
+        None, "--steam-dir", "-d", help="Optional custom AoE2:DE install or RMS folder."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    """Auto-detect local Age of Empires II: Definitive Edition Steam installations."""
+    installs = find_aoe2de_installs(steam_dir)
+    maps = discover_maps(steam_dir=steam_dir, include_samples=True)
+    official_count = sum(1 for m in maps if m.category in ("official", "real_world"))
+    sample_count = sum(1 for m in maps if m.category == "sample")
+
+    payload = {
+        "installs": [{"path": str(p), "source": src} for p, src in installs],
+        "official_maps": official_count,
+        "sample_maps": sample_count,
+        "total_maps": len(maps),
+    }
+    if as_json:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+
+    if installs:
+        lines = [f"[green]✓[/green] [bold]{src}[/bold]: {p}" for p, src in installs]
+        body = "\n".join(lines) + f"\n\nDiscovered [bold cyan]{official_count}[/bold cyan] Steam maps (+ {sample_count} built-in samples)."
+    else:
+        body = (
+            "[yellow]No AoE2:DE Steam installation detected yet.[/yellow]\n"
+            "When Steam finishes installing, re-run [bold]aoe2previewz detect[/bold] or pass "
+            "[bold]--steam-dir <path>[/bold].\n\n"
+            f"Built-in sample maps ready right now: [bold cyan]{sample_count}[/bold cyan]"
+        )
+
+    console.print(Panel(body, title="AoE2:DE Install Detection", border_style="gold1"))
+
+
+@app.command(name="list")
+def list_maps(
+    steam_dir: Optional[Path] = typer.Option(
+        None, "--steam-dir", "-d", help="Optional custom AoE2:DE install or RMS folder."
+    ),
+    category: Optional[str] = typer.Option(
+        None, "--category", "-c", help="Filter by category: official, real_world, custom, sample."
+    ),
+    search: Optional[str] = typer.Option(
+        None, "--search", "-q", help="Filter maps by name substring."
+    ),
+    include_samples: bool = typer.Option(
+        True, "--samples/--no-samples", help="Include built-in sample maps."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit JSON catalog for app integrations."),
+) -> None:
+    """List discovered AoE2:DE maps."""
+    maps = discover_maps(steam_dir=steam_dir, include_samples=include_samples)
+    if category:
+        maps = [m for m in maps if m.category == category.lower()]
+    if search:
+        q = search.lower()
+        maps = [m for m in maps if q in m.name.lower() or q in m.id]
+
+    if as_json:
+        payload = [
+            {
+                "id": m.id,
+                "name": m.name,
+                "path": str(m.path),
+                "category": m.category,
+                "source": m.source,
+                "extension": m.extension,
+            }
+            for m in maps
+        ]
+        typer.echo(json.dumps(payload, indent=2))
+        return
+
+    table = Table(title=f"Discovered AoE2:DE Maps ({len(maps)})", border_style="bright_black")
+    table.add_column("ID", style="cyan", no_wrap=True)
+    table.add_column("Name", style="bold white")
+    table.add_column("Category", style="gold1")
+    table.add_column("Source", style="green")
+    table.add_column("File", style="dim")
+
+    for m in maps:
+        table.add_row(m.id, m.name, m.category, m.source, m.path.name)
+
+    console.print(table)
+
+
+@app.command()
+def render(
+    map_query: str = typer.Argument(..., help="Map ID, name (e.g. arabia), or path to a .rms file."),
+    style: str = typer.Option("diorama", "--style", "-s", help="Visual style: diorama, parchment, or tactical."),
+    players: int = typer.Option(4, "--players", "-p", min=2, max=8, help="Number of players (2-8)."),
+    size: MapSize = typer.Option(MapSize.MEDIUM, "--size", "-z", help="Map size preset."),
+    seed: Optional[int] = typer.Option(42, "--seed", help="Deterministic generation seed."),
+    random_seed: bool = typer.Option(False, "--random-seed", "-r", help="Pick a fresh random seed."),
+    width: int = typer.Option(1600, "--width", "-W", min=400, max=4096, help="Output image width in px."),
+    height: int = typer.Option(1040, "--height", "-H", min=300, max=4096, help="Output image height in px."),
+    output: Optional[Path] = typer.Option(None, "--output", "-o", help="Output PNG path."),
+    steam_dir: Optional[Path] = typer.Option(None, "--steam-dir", "-d", help="Optional AoE2:DE install path."),
+    title_card: bool = typer.Option(True, "--title/--no-title", help="Show title plaque & legend."),
+    resources: bool = typer.Option(True, "--resources/--no-resources", help="Show gold/stone/berry/relic markers."),
+    badges: bool = typer.Option(True, "--badges/--no-badges", help="Show player P1..P8 badges."),
+    open_after: bool = typer.Option(False, "--open", help="Open rendered preview in macOS Preview."),
+    as_json: bool = typer.Option(False, "--json", help="Emit JSON render result."),
+) -> None:
+    """Render a high-resolution stylized preview PNG of an AoE2:DE map."""
+    style_norm = style.lower().strip()
+    if style_norm not in ("diorama", "parchment", "tactical"):
+        raise typer.BadParameter("Style must be one of: diorama, parchment, tactical.")
+
+    effective_seed = random.randint(1, 999999) if (random_seed or seed is None) else seed
+    t0 = time.perf_counter()
+
+    try:
+        discovered = resolve_map_query(map_query, steam_dir=steam_dir)
+    except FileNotFoundError as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+    include_dirs = get_include_dirs(steam_dir)
+    script = parse_rms_file(
+        discovered.path,
+        seed=effective_seed,
+        map_size=size,
+        players=players,
+        include_dirs=include_dirs,
+    )
+    # Keep pretty display name
+    script.name = discovered.name
+    grid = generate_map_from_rms(
+        script,
+        map_size=size,
+        players=players,
+        seed=effective_seed,
+        source_path=str(discovered.path),
+    )
+    cfg = RenderConfig(
+        style=style_norm,  # type: ignore[arg-type]
+        width=width,
+        height=height,
+        show_title_card=title_card,
+        show_resources=resources,
+        show_player_badges=badges,
+    )
+    img = render_map(grid, cfg)
+
+    out_path = output or Path("out") / f"{discovered.id}_{style_norm}_s{effective_seed}.png"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_path, format="PNG", optimize=True)
+    elapsed = round(time.perf_counter() - t0, 2)
+
+    stats = grid.summary_stats()
+    result = {
+        "map_id": discovered.id,
+        "name": discovered.name,
+        "style": style_norm,
+        "output": str(out_path.resolve()),
+        "width": width,
+        "height": height,
+        "elapsed_seconds": elapsed,
+        "stats": stats,
+        "warnings": grid.warnings,
+    }
+
+    if as_json:
+        typer.echo(json.dumps(result, indent=2))
+    else:
+        console.print(
+            Panel(
+                f"[bold green]Rendered[/bold green] [bold]{discovered.name}[/bold] "
+                f"([cyan]{style_norm}[/cyan]) in [bold]{elapsed}s[/bold]\n"
+                f"Output: [underline]{out_path}[/underline]\n"
+                f"Water: {stats['water_pct']}%  •  Forest: {stats['forest_pct']}%  •  "
+                f"Max Elev: {stats['max_elevation']}  •  Objects: {stats['objects']}",
+                title="AoE2Previewz",
+                border_style="gold1",
+            )
+        )
+
+    if open_after:
+        subprocess.run(["open", str(out_path)], check=False)
+
+
+@app.command()
+def batch(
+    output_dir: Path = typer.Option(Path("out"), "--output-dir", "-o", help="Directory for rendered PNGs."),
+    style: str = typer.Option("diorama", "--style", "-s", help="Visual style: diorama, parchment, or tactical."),
+    players: int = typer.Option(4, "--players", "-p", min=2, max=8),
+    size: MapSize = typer.Option(MapSize.MEDIUM, "--size", "-z"),
+    seed: int = typer.Option(42, "--seed"),
+    width: int = typer.Option(1600, "--width", "-W"),
+    height: int = typer.Option(1040, "--height", "-H"),
+    steam_dir: Optional[Path] = typer.Option(None, "--steam-dir", "-d"),
+    limit: Optional[int] = typer.Option(None, "--limit", "-n", help="Render at most N maps."),
+) -> None:
+    """Batch-render previews for all discovered AoE2:DE maps."""
+    style_norm: RenderStyle = style.lower().strip()  # type: ignore[assignment]
+    if style_norm not in ("diorama", "parchment", "tactical"):
+        raise typer.BadParameter("Style must be one of: diorama, parchment, tactical.")
+
+    maps = discover_maps(steam_dir=steam_dir, include_samples=True)
+    if limit is not None:
+        maps = maps[:limit]
+
+    include_dirs = get_include_dirs(steam_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[bold blue]{task.description}"),
+        BarColumn(),
+        TextColumn("{task.completed}/{task.total}"),
+        TimeElapsedColumn(),
+        console=console,
+    ) as progress:
+        task = progress.add_task("Rendering map previews...", total=len(maps))
+        for m in maps:
+            progress.update(task, description=f"Rendering [gold1]{m.name}[/gold1]")
+            script = parse_rms_file(m.path, seed=seed, map_size=size, players=players, include_dirs=include_dirs)
+            script.name = m.name
+            grid = generate_map_from_rms(script, map_size=size, players=players, seed=seed, source_path=str(m.path))
+            img = render_map(grid, RenderConfig(style=style_norm, width=width, height=height))
+            img.save(output_dir / f"{m.id}_{style_norm}.png", format="PNG", optimize=True)
+            progress.advance(task)
+
+    console.print(f"[bold green]✓ Rendered {len(maps)} previews into {output_dir}[/bold green]")
