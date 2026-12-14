@@ -1,0 +1,86 @@
+/* Arabia — Classic open grassland / desert random map preview script */
+
+start_random
+  percent_chance 65
+    #define TEMPERATE_ARABIA
+  percent_chance 35
+    #define DESERT_ARABIA
+end_random
+
+if TEMPERATE_ARABIA
+  #const MAIN_GROUND GRASS
+  #const SECONDARY_GROUND GRASS2
+  #const MAIN_FOREST FOREST
+  #const ALT_FOREST PINE_FOREST
+else
+  #const MAIN_GROUND DESERT
+  #const SECONDARY_GROUND DIRT
+  #const MAIN_FOREST PALM_DESERT
+  #const ALT_FOREST DLC_ACACIAFOREST
+endif
+
+<PLAYER_SETUP>
+random_placement
+
+<LAND_GENERATION>
+base_terrain MAIN_GROUND
+
+create_player_lands
+{
+  terrain_type MAIN_GROUND
+  land_percent 100
+  base_size 12
+  circle_radius 34 0
+  border_fuzziness 15
+}
+
+<ELEVATION_GENERATION>
+create_elevation 5
+{
+  base_terrain MAIN_GROUND
+  number_of_tiles 1800
+  number_of_clumps 12
+}
+
+<CLIFF_GENERATION>
+min_number_of_cliffs 2
+max_number_of_cliffs 4
+min_length_of_cliff 4
+max_length_of_cliff 7
+
+<TERRAIN_GENERATION>
+create_terrain MAIN_FOREST
+{
+  base_terrain MAIN_GROUND
+  land_percent 14
+  number_of_clumps 18
+  set_avoid_player_start_areas 13
+  spacing_to_other_terrain_types 2
+}
+
+create_terrain ALT_FOREST
+{
+  base_terrain MAIN_GROUND
+  land_percent 4
+  number_of_clumps 6
+  set_avoid_player_start_areas 16
+}
+
+create_terrain SECONDARY_GROUND
+{
+  base_terrain MAIN_GROUND
+  land_percent 12
+  number_of_clumps 14
+}
+
+<OBJECTS_GENERATION>
+#include_drs GeneratingObjects.inc
+
+create_object OAKTREE
+{
+  number_of_objects 3
+  set_gaia_object_only
+  set_place_for_every_player
+  min_distance_to_players 4
+  max_distance_to_players 7
+}
