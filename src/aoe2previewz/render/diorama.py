@@ -1,0 +1,658 @@
+"""Stylized 3D isometric tabletop diorama renderer for AoE2:DE map previews."""
+
+from __future__ import annotations
+
+import math
+import random
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter
+
+from aoe2previewz.models import MapGrid, MapObject, ObjectKind, RenderConfig, TerrainKind
+from aoe2previewz.render.palettes import (
+    DIORAMA_TERRAIN_RGB,
+    build_palette_lut,
+    load_font,
+    player_color,
+    resize_float_bilinear,
+)
+
+
+def _compute_iso_transform(
+    size: int,
+    width: int,
+    height: int,
+) -> tuple[float, float, float, float, float]:
+    """Compute (origin_x, origin_y, half_w, half_h, elev_scale) for the isometric diamond."""
+    # Leave generous room for the 3D cutaway plinth, top hills, and title plaque
+    usable_w = width * 0.86
+    usable_h = height * 0.72
+    half_w = min(usable_w / (2.0 * size), (usable_h / (2.0 * size)) * 1.92)
+    half_h = half_w * 0.52
+    elev_scale = half_h * 2.15
+
+    origin_x = width * 0.5
+    diamond_h = 2.0 * size * half_h
+    origin_y = (height - diamond_h) * 0.44 + elev_scale * 1.6
+    return origin_x, origin_y, half_w, half_h, elev_scale
+
+
+def _project(
+    tx: float,
+    ty: float,
+    h: float,
+    origin_x: float,
+    origin_y: float,
+    half_w: float,
+    half_h: float,
+    elev_scale: float,
+) -> tuple[float, float]:
+    sx = origin_x + (tx - ty) * half_w
+    sy = origin_y + (tx + ty) * half_h - h * elev_scale
+    return sx, sy
+
+
+def _make_studio_backdrop(width: int, height: int) -> np.ndarray:
+    """Create a warm charcoal-slate radial studio gradient backdrop."""
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    nx = (xx / width - 0.5) * 1.85
+    ny = (yy / height - 0.46) * 1.85
+    dist = np.clip(np.sqrt(nx * nx + ny * ny), 0.0, 1.45)
+    t = np.clip(dist / 1.35, 0.0, 1.0) ** 1.45
+
+    center_rgb = np.array([44.0, 48.0, 56.0], dtype=np.float32)
+    edge_rgb = np.array([18.0, 21.0, 27.0], dtype=np.float32)
+    bg = center_rgb * (1.0 - t[..., None]) + edge_rgb * t[..., None]
+    return np.clip(bg, 0, 255).astype(np.uint8)
+
+
+def _upsample_terrain_and_elevation(
+    grid: MapGrid,
+    target_res: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Upsample terrain colors (with hillshading, grain, & shoreline foam) and elevation."""
+    size = grid.size
+    lut = build_palette_lut(DIORAMA_TERRAIN_RGB)
+
+    # Upsample terrain IDs with nearest-neighbor and elevation with smooth bilinear
+    t_img = Image.fromarray(grid.terrain, mode="L").resize(
+        (target_res, target_res), resample=Image.Resampling.NEAREST
+    )
+    t_hi = np.asarray(t_img, dtype=np.uint8)
+
+    e_hi = resize_float_bilinear(grid.elevation, target_res)
+
+    rgb = lut[t_hi].copy()
+
+    # Smooth gentle blend across land-type boundaries (excluding sharp water coastlines)
+    water_mask = np.isin(
+        t_hi,
+        [
+            int(TerrainKind.WATER),
+            int(TerrainKind.MED_WATER),
+            int(TerrainKind.DEEP_WATER),
+            int(TerrainKind.SHALLOW),
+            int(TerrainKind.MANGROVE_SHALLOW),
+        ],
+    )
+    rgb_img = Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8), mode="RGB")
+    soft_rgb = np.asarray(rgb_img.filter(ImageFilter.GaussianBlur(radius=1.4)), dtype=np.float32)
+    rgb = np.where(water_mask[..., None], rgb * 0.7 + soft_rgb * 0.3, rgb * 0.52 + soft_rgb * 0.48)
+
+    # Subtle deterministic tactile surface grain
+    rng = np.random.default_rng(grid.seed + 7919)
+    grain = (rng.random((target_res, target_res), dtype=np.float32) - 0.5) * 11.0
+    rgb += grain[..., None]
+
+    # Coastline foam & shallow turquoise shimmer
+    if water_mask.any():
+        water_blur = np.asarray(
+            Image.fromarray((water_mask.astype(np.uint8) * 255), mode="L").filter(
+                ImageFilter.GaussianBlur(radius=2.8)
+            ),
+            dtype=np.float32,
+        ) / 255.0
+        # Foam right inside water touching land
+        foam = water_mask & (water_blur < 0.78) & (water_blur > 0.35)
+        foam_strength = np.clip((0.78 - water_blur) / 0.43, 0.0, 1.0)
+        foam_color = np.array([218.0, 240.0, 244.0], dtype=np.float32)
+        rgb = np.where(
+            foam[..., None],
+            rgb * (1.0 - 0.42 * foam_strength[..., None]) + foam_color * (0.42 * foam_strength[..., None]),
+            rgb,
+        )
+        # Subtle diagonal wave shimmer in open water
+        yy, xx = np.mgrid[0:target_res, 0:target_res].astype(np.float32)
+        ripples = np.sin((xx + yy * 0.65) * 0.28) * np.sin((xx * 0.4 - yy) * 0.19)
+        rgb = np.where(water_mask[..., None], rgb + ripples[..., None] * 4.5, rgb)
+
+    # Directional NW sun hillshading from elevation gradients
+    gy, gx = np.gradient(e_hi)
+    # Sun coming from top-left (-x, -y)
+    shade = (-gx * 0.85 - gy * 0.85) * 2.2
+    shade = np.clip(shade, -0.34, 0.30)
+
+    # Slight warm highlight on sunlit slopes, cool violet-blue shadow on dark slopes
+    lit_mult = 1.0 + shade
+    warm_tint = np.where(shade > 0, shade * 16.0, 0.0)
+    cool_tint = np.where(shade < 0, -shade * 18.0, 0.0)
+
+    rgb[..., 0] = rgb[..., 0] * lit_mult + warm_tint - cool_tint * 0.35
+    rgb[..., 1] = rgb[..., 1] * lit_mult + warm_tint * 0.55 - cool_tint * 0.1
+    rgb[..., 2] = rgb[..., 2] * lit_mult - warm_tint * 0.25 + cool_tint * 0.65
+
+    # Slight elevation brightness boost so plateaus pop
+    rgb += (e_hi[..., None] * 2.6)
+
+    # Gentle ambient darkening on forest floors
+    forest_mask = np.isin(
+        t_hi,
+        [
+            int(TerrainKind.FOREST),
+            int(TerrainKind.PINE_FOREST),
+            int(TerrainKind.JUNGLE),
+            int(TerrainKind.BAMBOO),
+        ],
+    )
+    rgb = np.where(forest_mask[..., None], rgb * 0.86, rgb)
+
+    return np.clip(rgb, 0, 255).astype(np.uint8), e_hi, t_hi
+
+
+def _draw_plinth_and_shadow(
+    canvas: Image.Image,
+    grid: MapGrid,
+    origin_x: float,
+    origin_y: float,
+    half_w: float,
+    half_h: float,
+    elev_scale: float,
+) -> None:
+    """Draw the floating diorama's grounded drop shadow and 3D cutaway plinth."""
+    size = grid.size
+    plinth_depth = max(24.0, half_h * size * 0.11)
+
+    # 1. Soft drop shadow underneath the slab
+    shadow_layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    sdraw = ImageDraw.Draw(shadow_layer)
+    offset_y = plinth_depth + 16.0
+    p_top = _project(0, 0, 0, origin_x, origin_y + offset_y, half_w * 1.01, half_h * 1.01, 0)
+    p_right = _project(size, 0, 0, origin_x, origin_y + offset_y, half_w * 1.01, half_h * 1.01, 0)
+    p_bot = _project(size, size, 0, origin_x, origin_y + offset_y, half_w * 1.01, half_h * 1.01, 0)
+    p_left = _project(0, size, 0, origin_x, origin_y + offset_y, half_w * 1.01, half_h * 1.01, 0)
+    sdraw.polygon([p_top, p_right, p_bot, p_left], fill=(6, 8, 12, 165))
+    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=22))
+    canvas.paste(shadow_layer, (0, 0), shadow_layer)
+
+    # 2. Cutaway strata along the two front faces:
+    #    Left-front face: ty = size - 1, tx = 0..size-1
+    #    Right-front face: tx = size - 1, ty = 0..size-1
+    draw = ImageDraw.Draw(canvas)
+    water_ids = {
+        int(TerrainKind.WATER),
+        int(TerrainKind.MED_WATER),
+        int(TerrainKind.DEEP_WATER),
+        int(TerrainKind.SHALLOW),
+        int(TerrainKind.MANGROVE_SHALLOW),
+    }
+
+    # Left-front face (sunlit warm earth / teal water cross-section)
+    for tx in range(size):
+        t_val = int(grid.terrain[size - 1, tx])
+        h0 = float(grid.elevation[size - 1, tx])
+        h1 = float(grid.elevation[size - 1, min(size - 1, tx + 1)])
+        x0, y0 = _project(tx, size, h0, origin_x, origin_y, half_w, half_h, elev_scale)
+        x1, y1 = _project(tx + 1, size, h1, origin_x, origin_y, half_w, half_h, elev_scale)
+        b0 = (x0, origin_y + (tx + size) * half_h + plinth_depth)
+        b1 = (x1, origin_y + (tx + 1 + size) * half_h + plinth_depth)
+
+        if t_val in water_ids:
+            # Water cross-section
+            draw.polygon([(x0, y0), (x1, y1), b1, b0], fill=(32, 96, 134))
+            # Thin bright meniscus
+            m0 = (x0, y0 + 3.5)
+            m1 = (x1, y1 + 3.5)
+            draw.polygon([(x0, y0), (x1, y1), m1, m0], fill=(78, 164, 194))
+        else:
+            # Layered earth + stone plinth
+            mid0 = (x0, y0 + plinth_depth * 0.34 + h0 * elev_scale * 0.4)
+            mid1 = (x1, y1 + plinth_depth * 0.34 + h1 * elev_scale * 0.4)
+            draw.polygon([(x0, y0), (x1, y1), mid1, mid0], fill=(124, 96, 68))
+            draw.polygon([mid0, mid1, b1, b0], fill=(88, 78, 70))
+
+    # Right-front face (shadowed cool earth / deep water cross-section)
+    for ty in range(size):
+        t_val = int(grid.terrain[ty, size - 1])
+        h0 = float(grid.elevation[ty, size - 1])
+        h1 = float(grid.elevation[min(size - 1, ty + 1), size - 1])
+        x0, y0 = _project(size, ty, h0, origin_x, origin_y, half_w, half_h, elev_scale)
+        x1, y1 = _project(size, ty + 1, h1, origin_x, origin_y, half_w, half_h, elev_scale)
+        b0 = (x0, origin_y + (size + ty) * half_h + plinth_depth)
+        b1 = (x1, origin_y + (size + ty + 1) * half_h + plinth_depth)
+
+        if t_val in water_ids:
+            draw.polygon([(x0, y0), (x1, y1), b1, b0], fill=(20, 68, 102))
+            m0 = (x0, y0 + 3.5)
+            m1 = (x1, y1 + 3.5)
+            draw.polygon([(x0, y0), (x1, y1), m1, m0], fill=(56, 132, 164))
+        else:
+            mid0 = (x0, y0 + plinth_depth * 0.34 + h0 * elev_scale * 0.4)
+            mid1 = (x1, y1 + plinth_depth * 0.34 + h1 * elev_scale * 0.4)
+            draw.polygon([(x0, y0), (x1, y1), mid1, mid0], fill=(90, 68, 48))
+            draw.polygon([mid0, mid1, b1, b0], fill=(60, 54, 52))
+
+    # Subtle bottom bevel highlight along the very front edge
+    front_bot = (origin_x, origin_y + (2 * size) * half_h + plinth_depth)
+    left_bot = (origin_x - size * half_w, origin_y + size * half_h + plinth_depth)
+    right_bot = (origin_x + size * half_w, origin_y + size * half_h + plinth_depth)
+    draw.line([left_bot, front_bot, right_bot], fill=(42, 38, 36), width=2)
+
+
+def _splat_heightfield(
+    canvas_arr: np.ndarray,
+    rgb_hi: np.ndarray,
+    elev_hi: np.ndarray,
+    size: int,
+    origin_x: float,
+    origin_y: float,
+    half_w: float,
+    half_h: float,
+    elev_scale: float,
+) -> None:
+    """Vectorized back-to-front isometric heightfield splatting onto canvas_arr."""
+    res = rgb_hi.shape[0]
+    h_img, w_img = canvas_arr.shape[:2]
+    scale = size / float(res)
+
+    tx_vals = np.arange(res, dtype=np.float32) * scale
+    # Back-to-front: ty increases from 0 to res-1
+    for iy in range(res):
+        ty = iy * scale
+        e_row = elev_hi[iy]
+        c_row = rgb_hi[iy]
+
+        sx = np.rint(origin_x + (tx_vals - ty) * half_w).astype(np.int32)
+        sy = np.rint(origin_y + (tx_vals + ty) * half_h - e_row * elev_scale).astype(np.int32)
+
+        valid = (sx >= 1) & (sx < w_img - 2) & (sy >= 1) & (sy < h_img - 4)
+        if not valid.any():
+            continue
+        sx_v = sx[valid]
+        sy_v = sy[valid]
+        c_v = c_row[valid]
+
+        # 2x3 micro-splat fills steep hill faces cleanly with zero pinholes
+        for dy in (0, 1, 2):
+            canvas_arr[sy_v + dy, sx_v] = c_v
+            canvas_arr[sy_v + dy, sx_v + 1] = c_v
+
+
+def _draw_tree(
+    draw: ImageDraw.ImageDraw,
+    sx: float,
+    sy: float,
+    style: str,
+    scale: float,
+    rng: random.Random,
+) -> None:
+    r = max(2.2, scale * rng.uniform(0.85, 1.22))
+    # Ground shadow
+    draw.ellipse([sx - r * 0.9, sy - r * 0.25, sx + r * 1.15, sy + r * 0.55], fill=(22, 34, 20, 105))
+
+    if style == "pine" or style == "snow":
+        # Trunk
+        draw.line([(sx, sy), (sx, sy - r * 0.7)], fill=(78, 54, 36), width=max(1, int(r * 0.35)))
+        base_col = (196, 218, 224) if style == "snow" else (34, 86, 48)
+        top_col = (242, 248, 252) if style == "snow" else (62, 128, 68)
+        # Two stacked pine cones
+        draw.polygon(
+            [(sx, sy - r * 2.5), (sx - r * 0.95, sy - r * 0.55), (sx + r * 0.95, sy - r * 0.55)],
+            fill=base_col,
+        )
+        draw.polygon(
+            [(sx, sy - r * 2.5), (sx - r * 0.65, sy - r * 1.25), (sx + r * 0.55, sy - r * 1.25)],
+            fill=top_col,
+        )
+    elif style == "palm":
+        lean = rng.uniform(-r * 0.45, r * 0.45)
+        top_x, top_y = sx + lean, sy - r * 2.1
+        draw.line([(sx, sy), (top_x, top_y)], fill=(124, 92, 54), width=max(1, int(r * 0.3)))
+        for ang in (-2.5, -1.7, -0.8, 0.2, 1.0):
+            fx = top_x + math.cos(ang) * r * 1.2
+            fy = top_y + math.sin(ang) * r * 0.75 + r * 0.25
+            draw.line([(top_x, top_y), (fx, fy)], fill=(78, 144, 58), width=max(1, int(r * 0.32)))
+    elif style == "bamboo":
+        for dx in (-r * 0.4, 0.0, r * 0.4):
+            draw.line([(sx + dx, sy), (sx + dx, sy - r * 2.1)], fill=(96, 158, 62), width=max(1, int(r * 0.28)))
+        draw.ellipse([sx - r * 0.75, sy - r * 2.4, sx + r * 0.75, sy - r * 1.2], fill=(122, 184, 74))
+    else:
+        # Rounded sunlit oak/jungle canopy puff
+        draw.line([(sx, sy), (sx, sy - r * 0.75)], fill=(86, 60, 38), width=max(1, int(r * 0.35)))
+        dark = (34, 82, 36) if style == "jungle" else (44, 96, 40)
+        mid = (54, 126, 52) if style == "jungle" else (72, 134, 54)
+        hi = (98, 168, 72) if style == "jungle" else (114, 174, 76)
+        draw.ellipse([sx - r, sy - r * 2.15, sx + r, sy - r * 0.35], fill=dark)
+        draw.ellipse([sx - r * 0.9, sy - r * 2.25, sx + r * 0.8, sy - r * 0.65], fill=mid)
+        draw.ellipse([sx - r * 0.72, sy - r * 2.15, sx + r * 0.25, sy - r * 1.25], fill=hi)
+
+
+def _draw_gold(draw: ImageDraw.ImageDraw, sx: float, sy: float, s: float) -> None:
+    r = max(2.8, s * 1.15)
+    draw.ellipse([sx - r, sy - r * 0.3, sx + r * 1.1, sy + r * 0.5], fill=(24, 20, 12, 110))
+    draw.polygon(
+        [(sx - r, sy), (sx - r * 0.35, sy - r * 1.15), (sx + r * 0.45, sy - r * 0.9), (sx + r, sy + r * 0.1), (sx, sy + r * 0.35)],
+        fill=(228, 172, 32),
+    )
+    draw.polygon(
+        [(sx - r * 0.55, sy - r * 0.2), (sx - r * 0.25, sy - r * 1.1), (sx + r * 0.25, sy - r * 0.55)],
+        fill=(255, 226, 98),
+    )
+
+
+def _draw_stone(draw: ImageDraw.ImageDraw, sx: float, sy: float, s: float) -> None:
+    r = max(2.6, s * 1.1)
+    draw.ellipse([sx - r, sy - r * 0.3, sx + r * 1.05, sy + r * 0.45], fill=(22, 24, 28, 105))
+    draw.polygon(
+        [(sx - r, sy), (sx - r * 0.4, sy - r * 0.95), (sx + r * 0.55, sy - r * 0.8), (sx + r, sy + r * 0.1), (sx, sy + r * 0.3)],
+        fill=(166, 174, 182),
+    )
+    draw.polygon(
+        [(sx - r * 0.5, sy - r * 0.15), (sx - r * 0.3, sy - r * 0.92), (sx + r * 0.25, sy - r * 0.45)],
+        fill=(218, 224, 232),
+    )
+
+
+def _draw_forage(draw: ImageDraw.ImageDraw, sx: float, sy: float, s: float) -> None:
+    r = max(2.2, s * 0.85)
+    draw.ellipse([sx - r, sy - r * 1.1, sx + r, sy + r * 0.35], fill=(42, 108, 48))
+    for dx, dy in [(-r * 0.4, -r * 0.55), (r * 0.3, -r * 0.65), (0.0, -r * 0.2)]:
+        draw.ellipse([sx + dx - 1.5, sy + dy - 1.5, sx + dx + 1.5, sy + dy + 1.5], fill=(224, 48, 68))
+
+
+def _draw_relic(draw: ImageDraw.ImageDraw, sx: float, sy: float, s: float) -> None:
+    r = max(3.5, s * 1.25)
+    # Soft golden aura
+    draw.ellipse([sx - r * 1.4, sy - r * 1.7, sx + r * 1.4, sy + r * 0.6], fill=(255, 224, 96, 85))
+    draw.rectangle([sx - r * 0.35, sy - r * 1.35, sx + r * 0.35, sy], fill=(246, 202, 54), outline=(142, 98, 18))
+    draw.ellipse([sx - r * 0.45, sy - r * 1.6, sx + r * 0.45, sy - r * 0.9], fill=(255, 246, 178))
+
+
+def _draw_wall(draw: ImageDraw.ImageDraw, sx: float, sy: float, s: float, palisade: bool) -> None:
+    w = max(2.2, s * 0.72)
+    h = max(3.5, s * 1.25)
+    if palisade:
+        draw.rectangle([sx - w, sy - h, sx + w, sy + 1], fill=(138, 98, 56), outline=(82, 56, 30))
+    else:
+        draw.rectangle([sx - w, sy - h, sx + w, sy + 1], fill=(182, 180, 174), outline=(112, 110, 106))
+        draw.rectangle([sx - w, sy - h, sx + w, sy - h + 2], fill=(222, 220, 214))
+
+
+def _draw_town_center(
+    draw: ImageDraw.ImageDraw,
+    sx: float,
+    sy: float,
+    s: float,
+    p_color: tuple[int, int, int],
+) -> None:
+    r = max(8.5, s * 2.55)
+    # Soft shadow
+    draw.ellipse([sx - r * 1.25, sy - r * 0.4, sx + r * 1.35, sy + r * 0.75], fill=(14, 18, 22, 130))
+    # Stone courtyard base
+    draw.polygon(
+        [(sx, sy - r * 0.65), (sx + r * 1.15, sy), (sx, sy + r * 0.65), (sx - r * 1.15, sy)],
+        fill=(192, 184, 166),
+        outline=(118, 112, 98),
+    )
+    # Miniature timber/stone walls
+    wall_h = r * 0.85
+    draw.polygon(
+        [(sx - r * 0.78, sy - r * 0.1), (sx, sy + r * 0.35), (sx, sy + r * 0.35 - wall_h), (sx - r * 0.78, sy - r * 0.1 - wall_h)],
+        fill=(226, 214, 192),
+    )
+    draw.polygon(
+        [(sx + r * 0.78, sy - r * 0.1), (sx, sy + r * 0.35), (sx, sy + r * 0.35 - wall_h), (sx + r * 0.78, sy - r * 0.1 - wall_h)],
+        fill=(186, 174, 152),
+    )
+    # Bright player-colored pitched roof
+    roof_dark = tuple(max(0, int(c * 0.76)) for c in p_color)
+    roof_top = (sx, sy - wall_h - r * 0.85)
+    draw.polygon(
+        [roof_top, (sx - r * 0.92, sy - wall_h - r * 0.05), (sx, sy - wall_h + r * 0.42)],
+        fill=p_color,
+    )
+    draw.polygon(
+        [roof_top, (sx + r * 0.92, sy - wall_h - r * 0.05), (sx, sy - wall_h + r * 0.42)],
+        fill=roof_dark,
+    )
+    # Tiny flagpole
+    draw.line([(sx, roof_top[1]), (sx, roof_top[1] - r * 0.65)], fill=(242, 236, 220), width=2)
+    draw.polygon(
+        [(sx, roof_top[1] - r * 0.65), (sx + r * 0.5, roof_top[1] - r * 0.45), (sx, roof_top[1] - r * 0.28)],
+        fill=p_color,
+    )
+
+
+def _draw_cliffs(
+    draw: ImageDraw.ImageDraw,
+    grid: MapGrid,
+    origin_x: float,
+    origin_y: float,
+    half_w: float,
+    half_h: float,
+    elev_scale: float,
+) -> None:
+    for cliff in grid.cliffs:
+        pts: list[tuple[float, float]] = []
+        for tx, ty in cliff.points:
+            ix = max(0, min(grid.size - 1, int(round(tx))))
+            iy = max(0, min(grid.size - 1, int(round(ty))))
+            h = float(grid.elevation[iy, ix])
+            pts.append(_project(tx, ty, h, origin_x, origin_y, half_w, half_h, elev_scale))
+        if len(pts) < 2:
+            continue
+        # Shadow under cliff
+        shadow_pts = [(x + 3, y + 6) for x, y in pts]
+        draw.line(shadow_pts, fill=(28, 24, 20, 130), width=11, joint="curve")
+        # Rock face
+        face_pts = [(x, y + 2) for x, y in pts]
+        draw.line(face_pts, fill=(116, 102, 86), width=9, joint="curve")
+        # Sunlit top rim
+        top_pts = [(x, y - 3) for x, y in pts]
+        draw.line(top_pts, fill=(176, 162, 140), width=4, joint="curve")
+
+
+def _draw_title_and_legend(
+    canvas: Image.Image,
+    grid: MapGrid,
+    config: RenderConfig,
+) -> None:
+    if not config.show_title_card:
+        return
+    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    w, h = canvas.size
+
+    title_font = load_font(34, serif=True, bold=True)
+    sub_font = load_font(15, serif=False, bold=False)
+    small_font = load_font(13, serif=False, bold=False)
+
+    # Bottom-left glassmorphic title plaque
+    pad = 28
+    card_w = max(310, min(460, len(grid.name) * 20 + 110))
+    card_h = 88
+    x0, y0 = pad, h - pad - card_h
+    draw.rounded_rectangle(
+        [x0, y0, x0 + card_w, y0 + card_h],
+        radius=14,
+        fill=(18, 22, 28, 198),
+        outline=(212, 182, 114, 150),
+        width=2,
+    )
+    draw.text((x0 + 20, y0 + 14), grid.name, fill=(246, 240, 224, 255), font=title_font)
+    subtitle = f"{grid.players} Players  •  {grid.size}×{grid.size}  •  Seed {grid.seed}  •  Diorama"
+    draw.text((x0 + 20, y0 + 56), subtitle, fill=(184, 192, 204, 235), font=sub_font)
+
+    # Bottom-right compact resource legend
+    leg_w, leg_h = 264, 52
+    lx0, ly0 = w - pad - leg_w, h - pad - leg_h
+    draw.rounded_rectangle(
+        [lx0, ly0, lx0 + leg_w, ly0 + leg_h],
+        radius=12,
+        fill=(18, 22, 28, 185),
+        outline=(255, 255, 255, 42),
+        width=1,
+    )
+    items = [
+        ((246, 202, 54), "Gold"),
+        ((186, 194, 204), "Stone"),
+        ((224, 54, 72), "Berries"),
+        ((255, 236, 132), "Relic"),
+    ]
+    cx = lx0 + 18
+    cy = ly0 + leg_h // 2
+    for col, label in items:
+        draw.ellipse([cx - 5, cy - 5, cx + 5, cy + 5], fill=(*col, 255))
+        draw.text((cx + 10, cy - 8), label, fill=(224, 228, 234, 235), font=small_font)
+        cx += 62
+
+    canvas.paste(overlay, (0, 0), overlay)
+
+
+def render_diorama(grid: MapGrid, config: RenderConfig) -> Image.Image:
+    """Render a high-DPI stylized 3D isometric diorama of the MapGrid."""
+    width, height = config.width, config.height
+    origin_x, origin_y, half_w, half_h, elev_scale = _compute_iso_transform(grid.size, width, height)
+
+    # 1. Studio backdrop
+    bg_arr = _make_studio_backdrop(width, height)
+    canvas = Image.fromarray(bg_arr, mode="RGB")
+
+    # 2. Drop shadow & 3D cutaway plinth
+    _draw_plinth_and_shadow(canvas, grid, origin_x, origin_y, half_w, half_h, elev_scale)
+
+    # 3. Shaded upsampled heightfield splatted onto canvas
+    target_res = min(620, max(380, grid.size * 3))
+    rgb_hi, elev_hi, _ = _upsample_terrain_and_elevation(grid, target_res)
+    canvas_arr = np.asarray(canvas).copy()
+    _splat_heightfield(
+        canvas_arr,
+        rgb_hi,
+        elev_hi,
+        grid.size,
+        origin_x,
+        origin_y,
+        half_w,
+        half_h,
+        elev_scale,
+    )
+    canvas = Image.fromarray(canvas_arr, mode="RGB")
+
+    # 4. Draw cliffs, forest canopies, walls, resources, and player TCs on RGBA overlay
+    props_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    pdraw = ImageDraw.Draw(props_layer)
+
+    _draw_cliffs(pdraw, grid, origin_x, origin_y, half_w, half_h, elev_scale)
+
+    # Collect renderables (depth, kind_tag, payload) sorted back-to-front by tx + ty
+    rng = random.Random(grid.seed + 1337)
+    renderables: list[tuple[float, str, tuple]] = []
+
+    forest_styles = {
+        int(TerrainKind.FOREST): "oak",
+        int(TerrainKind.PINE_FOREST): "pine",
+        int(TerrainKind.PALM_FOREST): "palm",
+        int(TerrainKind.JUNGLE): "jungle",
+        int(TerrainKind.BAMBOO): "bamboo",
+        int(TerrainKind.SNOW_FOREST): "snow",
+        int(TerrainKind.ACACIA_FOREST): "palm",
+        int(TerrainKind.MANGROVE_SHALLOW): "jungle",
+    }
+
+    # Sample stylized trees across forest tiles (stride 2 keeps canopy lush and crisp!)
+    stride = 2 if grid.size <= 180 else 3
+    for ty in range(1, grid.size - 1, stride):
+        for tx in range(1, grid.size - 1, stride):
+            t_val = int(grid.terrain[ty, tx])
+            if t_val in forest_styles:
+                jx = tx + rng.uniform(-0.45, 0.45)
+                jy = ty + rng.uniform(-0.45, 0.45)
+                h = float(grid.elevation[ty, tx])
+                renderables.append((jx + jy, "tree", (jx, jy, h, forest_styles[t_val])))
+
+    # Add map objects
+    for obj in grid.objects:
+        if not config.show_resources and obj.kind in (
+            ObjectKind.GOLD,
+            ObjectKind.STONE,
+            ObjectKind.FORAGE,
+            ObjectKind.RELIC,
+            ObjectKind.FISH,
+            ObjectKind.SHORE_FISH,
+        ):
+            continue
+        ix = max(0, min(grid.size - 1, int(round(obj.x))))
+        iy = max(0, min(grid.size - 1, int(round(obj.y))))
+        h = float(grid.elevation[iy, ix])
+        renderables.append((obj.x + obj.y + 0.15, "obj", (obj, h)))
+
+    renderables.sort(key=lambda item: item[0])
+    prop_scale = max(2.8, half_w * 1.15)
+
+    for _depth, tag, payload in renderables:
+        if tag == "tree":
+            jx, jy, h, style = payload
+            sx, sy = _project(jx, jy, h, origin_x, origin_y, half_w, half_h, elev_scale)
+            _draw_tree(pdraw, sx, sy, style, prop_scale, rng)
+        else:
+            obj, h = payload
+            sx, sy = _project(obj.x, obj.y, h, origin_x, origin_y, half_w, half_h, elev_scale)
+            if obj.kind == ObjectKind.TOWN_CENTER:
+                _draw_town_center(pdraw, sx, sy, prop_scale, player_color(obj.player_id))
+            elif obj.kind == ObjectKind.GOLD:
+                _draw_gold(pdraw, sx, sy, prop_scale)
+            elif obj.kind == ObjectKind.STONE:
+                _draw_stone(pdraw, sx, sy, prop_scale)
+            elif obj.kind == ObjectKind.FORAGE:
+                _draw_forage(pdraw, sx, sy, prop_scale)
+            elif obj.kind == ObjectKind.RELIC:
+                _draw_relic(pdraw, sx, sy, prop_scale)
+            elif obj.kind in (ObjectKind.STONE_WALL, ObjectKind.PALISADE_WALL):
+                _draw_wall(pdraw, sx, sy, prop_scale, palisade=(obj.kind == ObjectKind.PALISADE_WALL))
+            elif obj.kind in (ObjectKind.FISH, ObjectKind.SHORE_FISH):
+                r = max(3.0, prop_scale * 0.9)
+                pdraw.arc([sx - r, sy - r * 0.45, sx + r, sy + r * 0.45], 190, 350, fill=(210, 244, 250, 175), width=2)
+            elif obj.kind in (
+                ObjectKind.TREE_OAK,
+                ObjectKind.TREE_PINE,
+                ObjectKind.TREE_PALM,
+                ObjectKind.TREE_JUNGLE,
+                ObjectKind.TREE_SNOW,
+                ObjectKind.TREE_BAMBOO,
+                ObjectKind.STRAGGLER_TREE,
+            ):
+                _draw_tree(pdraw, sx, sy, "oak", prop_scale * 0.9, rng)
+
+    # Player badges floating cleanly above TCs
+    if config.show_player_badges:
+        badge_font = load_font(13, serif=False, bold=True)
+        for ps in grid.player_starts:
+            ix = max(0, min(grid.size - 1, int(round(ps.x))))
+            iy = max(0, min(grid.size - 1, int(round(ps.y))))
+            h = float(grid.elevation[iy, ix])
+            sx, sy = _project(ps.x, ps.y, h, origin_x, origin_y, half_w, half_h, elev_scale)
+            by = sy - max(22.0, prop_scale * 5.2)
+            pcol = player_color(ps.player_id)
+            pdraw.rounded_rectangle(
+                [sx - 16, by - 10, sx + 16, by + 10],
+                radius=8,
+                fill=(18, 22, 28, 225),
+                outline=(*pcol, 255),
+                width=2,
+            )
+            pdraw.text((sx - 8, by - 7), f"P{ps.player_id}", fill=(246, 246, 248, 255), font=badge_font)
+
+    canvas.paste(props_layer, (0, 0), props_layer)
+
+    # 5. Title plaque & legend
+    _draw_title_and_legend(canvas, grid, config)
+    return canvas
