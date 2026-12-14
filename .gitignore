@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+
+# Swift / macOS
+macos/AoE2PreviewzApp/.build/
+macos/AoE2PreviewzApp/.swiftpm/
+.DS_Store
+
+# Generated previews
+out/
+*.png
+!docs/*.png
