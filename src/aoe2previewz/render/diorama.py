@@ -127,10 +127,11 @@ def _upsample_terrain_and_elevation(
         rgb = np.where(water_mask[..., None], rgb + ripples[..., None] * 4.5, rgb)
 
     # Directional NW sun hillshading from elevation gradients
+    # In isometric projection (sx ~ tx - ty, sy ~ tx + ty), the upper-left face of a hill
+    # has positive dE/dtx and positive dE/dty, so (+gx, +gy) faces the top-left sun!
     gy, gx = np.gradient(e_hi)
-    # Sun coming from top-left (-x, -y)
-    shade = (-gx * 0.85 - gy * 0.85) * 2.2
-    shade = np.clip(shade, -0.34, 0.30)
+    shade = (gx * 0.95 + gy * 0.55) * 1.9
+    shade = np.clip(shade, -0.30, 0.26)
 
     # Slight warm highlight on sunlit slopes, cool violet-blue shadow on dark slopes
     lit_mult = 1.0 + shade
@@ -476,9 +477,12 @@ def _draw_title_and_legend(
     sub_font = load_font(15, serif=False, bold=False)
     small_font = load_font(13, serif=False, bold=False)
 
-    # Bottom-left glassmorphic title plaque
+    # Bottom-left glassmorphic title plaque (sized dynamically to text width)
     pad = 28
-    card_w = max(310, min(460, len(grid.name) * 20 + 110))
+    subtitle = f"{grid.players} Players  •  {grid.size}×{grid.size}  •  Seed {grid.seed}  •  Diorama"
+    title_w = draw.textlength(grid.name, font=title_font)
+    sub_w = draw.textlength(subtitle, font=sub_font)
+    card_w = int(max(290.0, max(title_w, sub_w) + 44.0))
     card_h = 88
     x0, y0 = pad, h - pad - card_h
     draw.rounded_rectangle(
@@ -489,7 +493,6 @@ def _draw_title_and_legend(
         width=2,
     )
     draw.text((x0 + 20, y0 + 14), grid.name, fill=(246, 240, 224, 255), font=title_font)
-    subtitle = f"{grid.players} Players  •  {grid.size}×{grid.size}  •  Seed {grid.seed}  •  Diorama"
     draw.text((x0 + 20, y0 + 56), subtitle, fill=(184, 192, 204, 235), font=sub_font)
 
     # Bottom-right compact resource legend
