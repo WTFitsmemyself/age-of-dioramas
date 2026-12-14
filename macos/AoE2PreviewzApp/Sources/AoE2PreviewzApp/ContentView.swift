@@ -170,7 +170,8 @@ struct ContentView: View {
             Picker("Category", selection: $vm.categoryFilter) {
                 Text("All").tag("all")
                 Text("Official").tag("official")
-                Text("Sample").tag("sample")
+                Text("Real World").tag("real_world")
+                Text("Special").tag("special")
             }
             .pickerStyle(.segmented)
             .padding([.horizontal, .top], 10)
