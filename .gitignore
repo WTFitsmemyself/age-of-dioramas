@@ -4,6 +4,10 @@ __pycache__/
 *$py.class
 .venv/
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
 dist/
 build/
 *.egg-info/
@@ -11,19 +15,45 @@ build/
 # Swift / macOS / IDEs
 macos/AoE2PreviewzApp/.build/
 macos/AoE2PreviewzApp/.swiftpm/
+*.app/
 *.xcodeproj/
 *.xcworkspace/
 .vscode/
 .idea/
 .DS_Store
 
-# Environment & local secrets
+# Environment, local secrets & scratch workspaces
 .env
 .env.*
+tmp/
+.tmp/
+.worktrees/
 
-# Generated previews (keep curated README showcase images in docs/)
+# Proprietary AoE2:DE game assets & match files (AGENTS.md Hard Rule #1)
+*.sld
+*.smx
+*.slp
+*.drs
+*.dds
+*.dat
+*.aoe2scenario
+*.aoe2record
+!fixtures/**/*.aoe2scenario
+!fixtures/**/*.aoe2record
+
+# Generated previews & 3D/animated exports (keep curated docs, icons & golden tests)
+*.gif
+!docs/*.gif
+*.apng
+*.mp4
+*.webm
+*.glb
+*.gltf
+*.usdz
 out/
 *.png
+!tests/golden/**/*.png
+!macos/**/Assets.xcassets/**/*.png
 !docs/*.png
 
 # Claude Code: personal per-project settings (shared .claude/settings.json stays tracked)
