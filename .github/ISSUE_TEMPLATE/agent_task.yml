@@ -1,0 +1,26 @@
+name: Agent-Ready Task / Feature
+description: A scoped feature or improvement ready for a human or AI agent contributor
+title: "[Feat]: "
+labels: ["agent-ready"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: What should this change accomplish and why is it fun or useful?
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope & Likely Files
+      description: Which modules/files should be touched, and what is explicitly out of scope?
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      description: Concrete checklist of verifiable outcomes (tests, CLI flags, visual checks).
+    validations:
+      required: true
