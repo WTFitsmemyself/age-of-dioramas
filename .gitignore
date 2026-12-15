@@ -8,12 +8,20 @@ dist/
 build/
 *.egg-info/
 
-# Swift / macOS
+# Swift / macOS / IDEs
 macos/AoE2PreviewzApp/.build/
 macos/AoE2PreviewzApp/.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+.vscode/
+.idea/
 .DS_Store
 
-# Generated previews
+# Environment & local secrets
+.env
+.env.*
+
+# Generated previews (keep curated README showcase images in docs/)
 out/
 *.png
 !docs/*.png
