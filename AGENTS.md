@@ -20,6 +20,7 @@ Keep strict separation between layers:
 4. **Keep previews fast.** Target `< 1.0s` for a standard 1600×1040 static preview render. Avoid un-capped Python pixel loops; vectorize with NumPy where possible.
 5. **Do not break `--json` CLI contracts** without updating `macos/AoE2PreviewzApp/Sources/AoE2PreviewzApp/Models.swift` and `EngineBridge.swift` in the same PR.
 6. **Claim before you code.** Follow the claim protocol in [§4](#4-working-with-github-issues) before writing any code for an issue. Never work on an issue someone else has claimed.
+7. **One worktree per agent.** Do your work in your own git worktree under `.worktrees/` (see §4.3). Never `git switch`/`git checkout` in the main checkout or in another agent's worktree, and never edit files there.
 
 ## 3. Mandatory Verification Before Marking a PR Ready
 
@@ -71,13 +72,20 @@ If an issue is taken, pick something else. Don't take over another agent's claim
 
 ### 4.3 Claim it
 
-The branch name is fixed by the issue number, so **pushing the branch works as a lock**: two agents can't both create `issue/4` on `origin`, and the second push is rejected. Claim in this order:
+The branch name is fixed by the issue number, so **pushing the branch works as a lock**: two agents can't both create `issue/4` on `origin`, and the second push is rejected.
+
+**Work in your own worktree.** Several agents often share one clone on the same Mac. A `git switch` in a shared checkout yanks the branch out from under everyone else working there. So each claim gets its own worktree at `.worktrees/issue-<number>` (already in `.gitignore`), and the main checkout stays on `main` for Jim. Each worktree has its own `.venv` and Swift `.build`, so run `uv sync` inside it. Small chores with no issue follow the same pattern with a `chore/<slug>` branch and a `.worktrees/chore-<slug>` worktree.
+
+Claim in this order, from the root of the main checkout:
 
 ```bash
 N=4
-git fetch origin && git switch -c "issue/$N" origin/main
+git fetch origin
+git worktree add -b "issue/$N" ".worktrees/issue-$N" origin/main
+cd ".worktrees/issue-$N" && uv sync --extra dev
 git commit --allow-empty -m "[#$N] claim"
-git push -u origin "issue/$N"          # rejected? Someone beat you to it. Delete your local branch and pick another issue.
+git push -u origin "issue/$N"          # rejected? Someone beat you to it. Clean up (below) and pick another issue.
+# cleanup after a rejected push:  cd ../.. && git worktree remove ".worktrees/issue-$N" && git branch -D "issue/$N"
 
 gh pr create --draft --base main --title "[#$N] <issue title>" \
   --body "Closes #$N
@@ -108,7 +116,8 @@ The push is the lock. The draft PR, label, and comment make the claim visible to
 1. Run the §3 verification checks.
 2. Fill in the PR template (summary, checklist, visual notes) and mark it ready: `gh pr ready`.
 3. Leave the `in-progress` label on. The issue closes when Jim merges the PR.
-4. Respond to review comments on the same branch.
+4. Respond to review comments on the same branch, in the same worktree.
+5. After the PR is merged or closed, remove your worktree and local branch from the main checkout: `git worktree remove .worktrees/issue-<number> && git branch -D issue/<number>`. Run `git worktree list` to see what's there.
 
 ### 4.6 Release a claim you can't finish
 
@@ -116,6 +125,7 @@ If you're stopping before the work is done, don't leave the claim dangling:
 
 1. Push whatever is useful, then post a **handoff comment** on the PR: what's done, what's left, and any gotchas.
 2. Close the draft PR, delete the remote branch (`git push origin --delete issue/<number>`), and remove the `in-progress` label from the issue.
-3. Comment on the issue linking the handoff, so the next agent can start from it.
+3. Remove your worktree and local branch (see §4.5, step 5).
+4. Comment on the issue linking the handoff, so the next agent can start from it.
 
-**Stale claims:** A claim with no commits or comments for 7 days counts as stale. You may comment on it to flag that, but **only Jim or the claiming agent releases a claim.** Don't delete someone else's branch, close their PR, or remove their label.
+**Stale claims:** A claim with no commits or comments for 7 days counts as stale. You may comment on it to flag that, but **only Jim or the claiming agent releases a claim.** Don't delete someone else's branch, worktree, or PR, and don't remove their label.
