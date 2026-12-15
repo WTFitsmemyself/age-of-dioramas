@@ -25,3 +25,6 @@ macos/AoE2PreviewzApp/.swiftpm/
 out/
 *.png
 !docs/*.png
+
+# Claude Code: personal per-project settings (shared .claude/settings.json stays tracked)
+.claude/settings.local.json
