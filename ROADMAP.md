@@ -21,6 +21,11 @@ Focus: High-impact visual upgrades, faster iteration on random maps, and multi-v
 - **#5** — macOS App: interactive pan/zoom, `⌘C` copy-to-clipboard, drag-out PNG & `.app` bundle script
 - **#6** — RMS Engine: parenthesized math evaluator & additional official DE directives
 
+**Fixes:**
+- **#24** — Sample maps lose all resources when AoE2:DE is installed (real `GeneratingObjects.inc` shadows the built-in stand-in)
+- **#25** — Official maps render without sheep, hunt, boar & wolves (DE generic object names like `HERDABLE_A` unresolved)
+- **#26** — `uv run pytest` fails on a fresh clone: move pytest to a uv dependency group
+
 ---
 
 ## v0.3 — Infographic Mode & Extra Map Formats *(Milestone 2)*
