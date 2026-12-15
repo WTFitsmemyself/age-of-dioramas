@@ -35,8 +35,8 @@ Toggle between three built-in rendering styles for any map:
 
 ```bash
 # 1. Clone the repository
-git clone https://github.com/jtdevos/aoe2previewz.git
-cd aoe2previewz
+git clone https://github.com/jtdevos/age-of-dioramas.git
+cd age-of-dioramas
 
 # 2. Install Python dependencies into a local virtualenv
 uv sync --python 3.12 --extra dev
